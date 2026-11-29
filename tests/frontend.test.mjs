@@ -77,7 +77,7 @@ test("renders the live analysis instead of the original rookie mock", async () =
   assert.match(client, /analysis:\s*LiveAnalysis/);
 });
 
-// app/pfr.ts and app/api-client.ts have no imports, so they can be transpiled
+// app/pfr.ts, app/api-client.ts and app/trend-filters.ts have no imports, so they can be transpiled
 // and loaded directly without relying on Node's TypeScript support.
 async function loadModule(path) {
   const { default: ts } = await import("typescript");
@@ -125,11 +125,13 @@ test("links free-agent names to their PFR game log in a new tab", async () => {
 
 test("sends the free-agent age and position filters to the trends API", async () => {
   const { defensiveFreeAgentTrends } = await loadModule("app/api-client.ts");
+  const base = { ageOp: "lt", positions: [], positionMode: "include" };
   const cases = [
-    [{ maxAge: 28 }, { max_age: "28", position_groups: null }],
-    [{ maxAge: 0 }, { max_age: null, position_groups: null }],
-    [{ maxAge: 26, positionGroup: "LB" }, { max_age: "26", position_groups: "LB" }],
-    [{ maxAge: 0, positionGroup: "DB" }, { max_age: null, position_groups: "DB" }],
+    [{ ...base, age: 28 }, { age: "28", age_op: "lt", positions: null, position_mode: null, max_age: null }],
+    [{ ...base }, { age: null, age_op: null, positions: null, position_mode: null }],
+    [{ ...base, age: 30, ageOp: "gte" }, { age: "30", age_op: "gte" }],
+    [{ ...base, positions: ["CB", "S"], positionMode: "exclude" }, { age: null, positions: "CB,S", position_mode: "exclude" }],
+    [{ ...base, age: 25, ageOp: "lte", positions: ["DE"] }, { age: "25", age_op: "lte", positions: "DE", position_mode: "include" }],
   ];
   for (const [filters, want] of cases) {
     let requested;
@@ -140,17 +142,31 @@ test("sends the free-agent age and position filters to the trends API", async ()
     await defensiveFreeAgentTrends(fetcher, filters);
     assert.equal(requested.pathname, "/v1/free-agents/defensive-trends");
     assert.equal(requested.searchParams.get("limit"), "25");
+    assert.equal(requested.searchParams.get("position_groups"), null);
     for (const [key, value] of Object.entries(want)) {
       assert.equal(requested.searchParams.get(key), value, `${JSON.stringify(filters)} ${key}`);
     }
   }
 });
 
-test("offers All, DL, LB and DB position filters on the free-agent view", async () => {
-  const page = await readFile(new URL("app/page.tsx", root), "utf8");
-  assert.match(page, /aria-label="Position filter"/);
-  for (const label of ["All", "DL", "LB", "DB"]) {
-    assert.match(page, new RegExp(`label: "${label}"`));
+test("reads the free-agent age box", async () => {
+  const { parseAge } = await loadModule("app/trend-filters.ts");
+  for (const [text, want] of [["", undefined], ["  ", undefined], ["28", 28], [" 1 ", 1], ["60", 60]]) {
+    assert.equal(parseAge(text), want, JSON.stringify(text));
   }
-  assert.match(page, /onFiltersChange\(\{ positionGroup: filter\.value \}\)/);
+  for (const text of ["0", "61", "100", "2.5", "-3", "twenty", "28a"]) {
+    assert.equal(parseAge(text), null, JSON.stringify(text));
+  }
+});
+
+test("offers position chips with include/exclude and an age comparison on the free-agent view", async () => {
+  const page = await readFile(new URL("app/page.tsx", root), "utf8");
+  assert.match(page, /const trendPositions: TrendPosition\[\] = \["DE", "DT", "LB", "CB", "S"\]/);
+  assert.match(page, /aria-label="Include or exclude positions"/);
+  assert.match(page, /aria-label="Age comparison"/);
+  for (const operator of ["lt", "lte", "gt", "gte"]) {
+    assert.match(page, new RegExp(`value: "${operator}"`));
+  }
+  assert.match(page, /defaultTrendFilters: TrendFilters = \{ age: 28, ageOp: "lt"/);
+  assert.doesNotMatch(page, /positionGroup/);
 });

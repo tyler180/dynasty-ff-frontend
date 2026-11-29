@@ -5,8 +5,9 @@ import { useAuth } from "./auth";
 import {
   analyzeSnapshot,
   defensiveFreeAgentTrends,
+  type AgeOperator,
   type TrendFilters,
-  type TrendPositionGroup,
+  type TrendPosition,
   leagueCoordinates,
   syncSnapshot,
   waitForNewSnapshot,
@@ -19,6 +20,7 @@ import {
   type SyncMode,
 } from "./api-client";
 import { pfrGamelogUrl } from "./pfr";
+import { parseAge } from "./trend-filters";
 
 type View = "overview" | "roster" | "free-agents" | "draft";
 type RookiePool = "overall" | "offense" | "idp";
@@ -36,20 +38,17 @@ const teamViews: Array<{ id: View; label: string }> = [
 ];
 const draftView: { id: View; label: string } = { id: "draft", label: "Rookie board" };
 
-// Age filters for the free-agent view; 0 is no filter.
-const ageFilters = [
-  { value: 26, label: "Under 26" },
-  { value: 28, label: "Under 28" },
-  { value: 0, label: "Any age" },
+// Free-agent filter choices. The view opens on players younger than 28.
+const ageOperators: Array<{ value: AgeOperator; label: string }> = [
+  { value: "lt", label: "<" },
+  { value: "lte", label: "<=" },
+  { value: "gt", label: ">" },
+  { value: "gte", label: ">=" },
 ];
-
-// Position filters for the free-agent view; undefined is every group.
-const positionFilters: Array<{ value?: TrendPositionGroup; label: string }> = [
-  { label: "All" },
-  { value: "DL", label: "DL" },
-  { value: "LB", label: "LB" },
-  { value: "DB", label: "DB" },
-];
+const trendPositions: TrendPosition[] = ["DE", "DT", "LB", "CB", "S"];
+const defaultTrendFilters: TrendFilters = { age: 28, ageOp: "lt", positions: [], positionMode: "include" };
+// Wait for typing to pause before asking for a new list.
+const ageDebounceMilliseconds = 400;
 
 // Wait for the slider to settle before asking the model for a new plan.
 const capTargetDebounceMilliseconds = 450;
@@ -64,7 +63,7 @@ export default function Home() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("idle");
   const [syncMessage, setSyncMessage] = useState("");
   const [draftMode, setDraftMode] = useState(false);
-  const [trendFilters, setTrendFilters] = useState<TrendFilters>({ maxAge: 28 });
+  const [trendFilters, setTrendFilters] = useState<TrendFilters>(defaultTrendFilters);
   const [trends, setTrends] = useState<TrendsState>({ status: "idle" });
   const latestRequest = useRef(0);
   const latestTrendsRequest = useRef(0);
@@ -152,11 +151,13 @@ export default function Home() {
     if (next === "free-agents" && trends.status === "idle") void loadTrends(trendFilters);
   };
 
-  const changeTrendFilters = (change: Partial<TrendFilters>) => {
-    const next = { ...trendFilters, ...change };
+  // Stable, so the age box's debounce effect does not restart on each render.
+  const changeTrendFilters = useCallback((change: Partial<TrendFilters>) => {
+    const next = { ...latestTrendFilters.current, ...change };
+    latestTrendFilters.current = next;
     setTrendFilters(next);
     void loadTrends(next);
-  };
+  }, [loadTrends]);
 
   if (!auth.ready) return <AuthScreen title="Opening Dynasty FF…" />;
   if (!auth.user) {
@@ -488,25 +489,7 @@ function FreeAgents({
   return (
     <section className={state.status === "loading" ? "section is-updating" : "section"}>
       <SectionHeading title="Rising defenders">
-        <div className="section-tools filter-tools">
-          <div className="segmented" role="group" aria-label="Position filter">
-            {positionFilters.map((filter) => {
-              const active = filters.positionGroup === filter.value;
-              return (
-                <button key={filter.label} className={active ? "active" : ""} aria-pressed={active} onClick={() => onFiltersChange({ positionGroup: filter.value })}>
-                  {filter.label}
-                </button>
-              );
-            })}
-          </div>
-          <div className="segmented" role="group" aria-label="Age filter">
-            {ageFilters.map((filter) => (
-              <button key={filter.value} className={filters.maxAge === filter.value ? "active" : ""} aria-pressed={filters.maxAge === filter.value} onClick={() => onFiltersChange({ maxAge: filter.value })}>
-                {filter.label}
-              </button>
-            ))}
-          </div>
-        </div>
+        <TrendFilterControls filters={filters} onFiltersChange={onFiltersChange} />
       </SectionHeading>
       <p className="section-meta">
         {data
@@ -518,7 +501,13 @@ function FreeAgents({
         <p className="empty">{state.message} <button className="quiet-button" onClick={onRetry}>Try again</button></p>
       )}
       {(state.status === "idle" || (state.status === "loading" && !data)) && <p className="empty">Loading free agents…</p>}
-      {data && rising.length === 0 && <p className="empty">No available {filters.positionGroup ? `${filters.positionGroup}s` : "defenders"} are trending up right now.</p>}
+      {data && rising.length === 0 && (
+        <p className="empty">
+          {filters.age !== undefined || filters.positions.length > 0
+            ? "No rising free agents match these filters."
+            : "No available defenders are trending up right now."}
+        </p>
+      )}
       {rising.length > 0 && (
         <table className="table">
           <thead>
@@ -550,6 +539,75 @@ function FreeAgents({
         Compares each player&apos;s share of team defensive snaps in his last three games with the three before, which can reach back into last season. A rise counts when it is at least 10 points and at least two of the recent games confirm it.
       </p>
     </section>
+  );
+}
+
+// Position chips with an include/exclude switch, and an age comparison. The
+// age box is applied once typing pauses and only when it holds 1-60 or is
+// blank (any age).
+function TrendFilterControls({
+  filters,
+  onFiltersChange,
+}: {
+  filters: TrendFilters;
+  onFiltersChange: (change: Partial<TrendFilters>) => void;
+}) {
+  const [ageText, setAgeText] = useState(filters.age === undefined ? "" : String(filters.age));
+  const typedAge = parseAge(ageText);
+  const ageValid = typedAge !== null;
+
+  useEffect(() => {
+    if (typedAge === null || typedAge === filters.age) return;
+    const timeout = window.setTimeout(() => onFiltersChange({ age: typedAge }), ageDebounceMilliseconds);
+    return () => window.clearTimeout(timeout);
+  }, [typedAge, filters.age, onFiltersChange]);
+
+  const togglePosition = (position: TrendPosition) => {
+    const positions = filters.positions.includes(position)
+      ? filters.positions.filter((value) => value !== position)
+      : trendPositions.filter((value) => value === position || filters.positions.includes(value));
+    onFiltersChange({ positions });
+  };
+
+  return (
+    <div className="section-tools filter-tools">
+      <div className="filter-group">
+        <div className="segmented" role="group" aria-label="Include or exclude positions">
+          {(["include", "exclude"] as const).map((mode) => (
+            <button key={mode} className={filters.positionMode === mode ? "active" : ""} aria-pressed={filters.positionMode === mode} onClick={() => onFiltersChange({ positionMode: mode })}>
+              {mode === "include" ? "Only" : "Except"}
+            </button>
+          ))}
+        </div>
+        <div className="chips" role="group" aria-label="Positions">
+          {trendPositions.map((position) => {
+            const selected = filters.positions.includes(position);
+            return (
+              <button key={position} className={selected ? "chip selected" : "chip"} aria-pressed={selected} onClick={() => togglePosition(position)}>
+                {position}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <div className="filter-group age-filter">
+        <label htmlFor="age-operator">Age</label>
+        <select id="age-operator" aria-label="Age comparison" value={filters.ageOp} onChange={(event) => onFiltersChange({ ageOp: event.target.value as AgeOperator })}>
+          {ageOperators.map((operator) => (
+            <option key={operator.value} value={operator.value}>{operator.label}</option>
+          ))}
+        </select>
+        <input
+          aria-label="Age"
+          inputMode="numeric"
+          placeholder="any"
+          value={ageText}
+          aria-invalid={!ageValid}
+          title={ageValid ? undefined : "Enter an age from 1 to 60, or leave blank for any age"}
+          onChange={(event) => setAgeText(event.target.value)}
+        />
+      </div>
+    </div>
   );
 }
 
