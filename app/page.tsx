@@ -1,13 +1,16 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "./auth";
 import {
   analyzeSnapshot,
   defensiveFreeAgentTrends,
+  defensiveRosterComparison,
   type AgeOperator,
   type TrendFilters,
   type TrendPosition,
+  type RosterDefender,
+  type SeasonPoints,
   leagueCoordinates,
   syncSnapshot,
   waitForNewSnapshot,
@@ -20,11 +23,20 @@ import {
   type SyncMode,
 } from "./api-client";
 import { pfrGamelogUrl } from "./pfr";
+import { mflPlayerUrl } from "./mfl";
 import { parseAge } from "./trend-filters";
 
 type View = "overview" | "roster" | "free-agents" | "draft";
 type RookiePool = "overall" | "offense" | "idp";
 type SyncStatus = "idle" | "loading" | "syncing" | "current" | "error";
+type RosterState =
+  | { status: "idle" | "loading" }
+  | { status: "ready"; players: RosterDefender[]; pointsAvailable: boolean }
+  | { status: "error"; message: string };
+
+// Who a free agent is compared with: his position group or his exact position.
+type CompareBy = "group" | "position";
+
 type TrendsState =
   | { status: "idle" | "loading" }
   | { status: "ready"; data: NonNullable<DefensiveTrendsResponse["defensive_free_agent_trends"]> }
@@ -65,6 +77,8 @@ export default function Home() {
   const [draftMode, setDraftMode] = useState(false);
   const [trendFilters, setTrendFilters] = useState<TrendFilters>(defaultTrendFilters);
   const [trends, setTrends] = useState<TrendsState>({ status: "idle" });
+  const [defensiveRoster, setDefensiveRoster] = useState<RosterState>({ status: "idle" });
+  const latestRosterRequest = useRef(0);
   const latestRequest = useRef(0);
   const latestTrendsRequest = useRef(0);
   const hasRequested = useRef(false);
@@ -113,6 +127,25 @@ export default function Home() {
     }
   }, [auth.authorizedFetch]);
 
+  // Your defenders for the free-agent comparison; loaded with the tab, not per click.
+  const loadRoster = useCallback(async () => {
+    const requestId = ++latestRosterRequest.current;
+    setDefensiveRoster({ status: "loading" });
+    try {
+      const response = await defensiveRosterComparison(auth.authorizedFetch);
+      if (requestId !== latestRosterRequest.current) return;
+      if (!response.defensive_roster) throw new Error("Roster comparison response was empty");
+      setDefensiveRoster({
+        status: "ready",
+        players: response.defensive_roster.players ?? [],
+        pointsAvailable: response.defensive_roster.points_available,
+      });
+    } catch (cause) {
+      if (requestId !== latestRosterRequest.current) return;
+      setDefensiveRoster({ status: "error", message: cause instanceof Error ? cause.message : "Roster comparison request failed" });
+    }
+  }, [auth.authorizedFetch]);
+
   const createFreshSnapshot = useCallback(async (mode: SyncMode) => {
     setSyncStatus("syncing");
     setSyncMessage(mode === "draft" ? "Fetching live draft data…" : "Refreshing from MFL…");
@@ -126,15 +159,17 @@ export default function Home() {
         setView("draft");
       } else if (latestView.current === "free-agents") {
         void loadTrends(latestTrendFilters.current);
+        void loadRoster();
       } else {
-        // Free agents change with the snapshot; reload them the next time the tab opens.
+        // Free agents and your roster change with the snapshot; reload them the next time the tab opens.
         setTrends({ status: "idle" });
+        setDefensiveRoster({ status: "idle" });
       }
     } catch (cause) {
       setSyncMessage(cause instanceof Error ? cause.message : "Snapshot sync failed");
       setSyncStatus("error");
     }
-  }, [auth.authorizedFetch, loadAnalysis, loadTrends, snapshotObservedAt]);
+  }, [auth.authorizedFetch, loadAnalysis, loadTrends, loadRoster, snapshotObservedAt]);
 
   // Load on sign-in, then re-run whenever the cap relief target settles.
   useEffect(() => {
@@ -149,6 +184,7 @@ export default function Home() {
   const selectView = (next: View) => {
     setView(next);
     if (next === "free-agents" && trends.status === "idle") void loadTrends(trendFilters);
+    if (next === "free-agents" && defensiveRoster.status === "idle") void loadRoster();
   };
 
   // Stable, so the age box's debounce effect does not restart on each render.
@@ -245,7 +281,7 @@ export default function Home() {
         {view === "roster" && <RosterPlan analysis={analysis} />}
 
         {view === "free-agents" && (
-          <FreeAgents state={trends} filters={trendFilters} onFiltersChange={changeTrendFilters} onRetry={() => void loadTrends(trendFilters)} />
+          <FreeAgents state={trends} roster={defensiveRoster} filters={trendFilters} onFiltersChange={changeTrendFilters} onRetry={() => void loadTrends(trendFilters)} onRetryRoster={() => void loadRoster()} />
         )}
 
         {view === "draft" && (
@@ -473,15 +509,22 @@ function RookieBoard({
 
 function FreeAgents({
   state,
+  roster,
   filters,
   onFiltersChange,
   onRetry,
+  onRetryRoster,
 }: {
   state: TrendsState;
+  roster: RosterState;
   filters: TrendFilters;
   onFiltersChange: (change: Partial<TrendFilters>) => void;
   onRetry: () => void;
+  onRetryRoster: () => void;
 }) {
+  // One open comparison at a time; the group/position choice carries between rows.
+  const [comparing, setComparing] = useState<string>();
+  const [compareBy, setCompareBy] = useState<CompareBy>("group");
   const data = state.status === "ready" ? state.data : undefined;
   const rising = (data?.trends ?? []).filter((trend) => trend.signal === "rising");
   const latest = rising.find((trend) => trend.latest_week);
@@ -515,23 +558,44 @@ function FreeAgents({
               <th scope="col">Player</th>
               <th scope="col" className="num">Snap share</th>
               <th scope="col" className="num">Change</th>
+              <th scope="col" className="num">Points</th>
               <th scope="col" className="num wide">Confirmed</th>
               <th scope="col" className="wide">Recent games</th>
             </tr>
           </thead>
           <tbody>
-            {rising.map((trend) => (
-              <tr key={trend.player_id}>
-                <td>
-                  <TrendPlayerName trend={trend} />
-                  <span className="player-meta">{trend.position || trend.position_group.toUpperCase()} · {trend.age === null ? "age unknown" : `age ${trend.age}`}</span>
-                </td>
-                <td className="num">{sharePercent(trend.baseline.defense_snap_share)} → {sharePercent(trend.recent.defense_snap_share)}</td>
-                <td className="num">+{Math.round(trend.change_percentage_points)} pts</td>
-                <td className="num wide">{trend.confirming_games} of {trend.recent.games}</td>
-                <td className="wide"><Sparkline trend={trend} /></td>
-              </tr>
-            ))}
+            {rising.map((trend) => {
+              const open = comparing === trend.player_id;
+              return (
+                <Fragment key={trend.player_id}>
+                  <tr className={open ? "comparing" : undefined}>
+                    <td>
+                      <TrendPlayerName trend={trend} />
+                      <span className="player-meta">
+                        {trend.position || trend.position_group.toUpperCase()} · {trend.age === null ? "age unknown" : `age ${trend.age}`}
+                        <MflLink trend={trend} season={data?.league_season} />
+                        {" · "}
+                        <button className="inline-button" aria-expanded={open} aria-controls={`compare-${trend.player_id}`} onClick={() => setComparing(open ? undefined : trend.player_id)}>
+                          {open ? "Hide comparison" : "Compare"}
+                        </button>
+                      </span>
+                    </td>
+                    <td className="num">{sharePercent(trend.baseline.defense_snap_share)} → {sharePercent(trend.recent.defense_snap_share)}</td>
+                    <td className="num">+{Math.round(trend.change_percentage_points)} pts</td>
+                    <td className="num"><PointsCell points={trend.season_points} /></td>
+                    <td className="num wide">{trend.confirming_games} of {trend.recent.games}</td>
+                    <td className="wide"><Sparkline trend={trend} /></td>
+                  </tr>
+                  {open && (
+                    <tr className="compare-row" id={`compare-${trend.player_id}`}>
+                      <td colSpan={6}>
+                        <RosterComparison trend={trend} roster={roster} season={data?.league_season} compareBy={compareBy} onCompareByChange={setCompareBy} onRetry={onRetryRoster} />
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              );
+            })}
           </tbody>
         </table>
       )}
@@ -609,6 +673,136 @@ function TrendFilterControls({
       </div>
     </div>
   );
+}
+
+// The free agent and your players at his position group or exact position,
+// your players ordered by recent snap share.
+function RosterComparison({
+  trend,
+  roster,
+  season,
+  compareBy,
+  onCompareByChange,
+  onRetry,
+}: {
+  trend: DefensiveTrend;
+  roster: RosterState;
+  season?: number;
+  compareBy: CompareBy;
+  onCompareByChange: (compareBy: CompareBy) => void;
+  onRetry: () => void;
+}) {
+  const position = trend.position || trend.position_group.toUpperCase();
+  const scope = compareBy === "group" ? groupLabel(trend.position_group) : `${position}s`;
+  const yours = roster.status === "ready"
+    ? roster.players
+      .filter((player) => compareBy === "group" ? player.position_group === trend.position_group : player.position === trend.position)
+      .sort((left, right) => right.recent.defense_snap_share - left.recent.defense_snap_share)
+    : [];
+
+  return (
+    <div className="compare-panel">
+      <div className="compare-heading">
+        <p>Compared with your {scope}</p>
+        <div className="segmented" role="group" aria-label="Compare with">
+          {(["group", "position"] as const).map((choice) => (
+            <button key={choice} className={compareBy === choice ? "active" : ""} aria-pressed={compareBy === choice} onClick={() => onCompareByChange(choice)}>
+              {choice === "group" ? "Position group" : "Exact position"}
+            </button>
+          ))}
+        </div>
+      </div>
+      {roster.status === "error" && <p className="empty">{roster.message} <button className="quiet-button" onClick={onRetry}>Try again</button></p>}
+      {(roster.status === "idle" || roster.status === "loading") && <p className="empty">Loading your roster…</p>}
+      {roster.status === "ready" && (
+        <table className="table compact compare-table">
+          <thead>
+            <tr>
+              <th scope="col">Player</th>
+              <th scope="col" className="num">Snap share</th>
+              <th scope="col" className="num">Change</th>
+              <th scope="col" className="num">Points</th>
+              <th scope="col" className="wide">Recent games</th>
+            </tr>
+          </thead>
+          <tbody>
+            <ComparisonRow player={trend} label="Free agent" season={season} highlight />
+            {yours.map((player) => (
+              <ComparisonRow key={player.player_id} player={player} label={rosterStatusLabel(player.status)} season={season} />
+            ))}
+          </tbody>
+          {yours.length === 0 && (
+            <tfoot>
+              <tr><td colSpan={5}>You have no {scope} on your roster.</td></tr>
+            </tfoot>
+          )}
+        </table>
+      )}
+    </div>
+  );
+}
+
+function ComparisonRow({ player, label, season, highlight = false }: { player: DefensiveTrend; label: string; season?: number; highlight?: boolean }) {
+  const change = Math.round(player.change_percentage_points);
+  return (
+    <tr className={highlight ? "compare-subject" : undefined}>
+      <td>
+        <TrendPlayerName trend={player} />
+        <span className="player-meta">
+          {player.position || player.position_group.toUpperCase()} · {label} · {player.age === null ? "age unknown" : `age ${player.age}`}
+          <MflLink trend={player} season={season} />
+        </span>
+      </td>
+      <td className="num">{player.recent.games > 0 ? `${sharePercent(player.baseline.defense_snap_share)} → ${sharePercent(player.recent.defense_snap_share)}` : "—"}</td>
+      <td className="num">{player.recent.games > 0 ? `${change > 0 ? "+" : ""}${change} pts` : "—"}</td>
+      <td className="num"><PointsCell points={player.season_points} /></td>
+      <td className="wide"><Sparkline trend={player} /></td>
+    </tr>
+  );
+}
+
+// Points per game, with the season total underneath; a dash when unknown.
+function PointsCell({ points }: { points?: SeasonPoints }) {
+  if (!points) return <span className="player-meta">—</span>;
+  return (
+    <>
+      {points.points_per_game.toFixed(1)}/g
+      <span className="player-meta">{formatPoints(points.points)} total</span>
+    </>
+  );
+}
+
+function MflLink({ trend, season }: { trend: DefensiveTrend; season?: number }) {
+  const href = mflPlayerUrl(trend.mfl_player_id, season, leagueCoordinates.leagueId);
+  if (!href) return null;
+  return (
+    <>
+      {" · "}
+      <a className="meta-link" href={href} target="_blank" rel="noopener noreferrer" title={`${trend.name} on MyFantasyLeague (opens in a new tab)`}>MFL</a>
+    </>
+  );
+}
+
+function formatPoints(points: number): string {
+  return Number.isInteger(points) ? String(points) : points.toFixed(1);
+}
+
+function groupLabel(group: string): string {
+  switch (group.toUpperCase()) {
+    case "DL": return "defensive linemen";
+    case "LB": return "linebackers";
+    case "DB": return "defensive backs";
+    default: return "defenders";
+  }
+}
+
+function rosterStatusLabel(status: string): string {
+  switch (status) {
+    case "active": return "Active";
+    case "injured_reserve": return "IR";
+    case "taxi": return "Taxi";
+    default: return status;
+  }
 }
 
 // Weekly defensive snap share for the last eight games, oldest first.
