@@ -142,17 +142,29 @@ export type DefensiveTrendsResponse = {
     available_defensive_players: number;
     players_with_snap_data: number;
     excluded_by_age: number;
-    position_groups?: TrendPositionGroup[];
+    age_filter?: { age: number; op: AgeOperator };
+    positions?: TrendPosition[];
+    position_mode?: PositionMode;
+    list_built_at?: string;
+    saved?: boolean;
     config: { recent_games: number; minimum_confirming_games: number; max_age?: number };
     trends: DefensiveTrend[] | null;
   };
 };
 
-export type TrendPositionGroup = "DL" | "LB" | "DB";
+export type TrendPosition = "DE" | "DT" | "LB" | "CB" | "S";
+export type AgeOperator = "lt" | "lte" | "gt" | "gte";
+export type PositionMode = "include" | "exclude";
 
-// maxAge keeps players younger than it (0: any age); positionGroup limits the
-// list to one defensive group (undefined: all groups).
-export type TrendFilters = { maxAge: number; positionGroup?: TrendPositionGroup };
+// age with ageOp compares each player's age (undefined: any age; players with
+// no known age are always kept). positions are kept or removed as
+// positionMode says; an empty list keeps every position.
+export type TrendFilters = {
+  age?: number;
+  ageOp: AgeOperator;
+  positions: TrendPosition[];
+  positionMode: PositionMode;
+};
 
 export async function defensiveFreeAgentTrends(
   fetcher: AuthorizedFetch,
@@ -163,8 +175,14 @@ export async function defensiveFreeAgentTrends(
     league_id: leagueCoordinates.leagueId,
     limit: "25",
   });
-  if (filters.maxAge > 0) query.set("max_age", String(filters.maxAge));
-  if (filters.positionGroup) query.set("position_groups", filters.positionGroup);
+  if (filters.age !== undefined) {
+    query.set("age", String(filters.age));
+    query.set("age_op", filters.ageOp);
+  }
+  if (filters.positions.length > 0) {
+    query.set("positions", filters.positions.join(","));
+    query.set("position_mode", filters.positionMode);
+  }
   return request<DefensiveTrendsResponse>(fetcher, `/v1/free-agents/defensive-trends?${query}`);
 }
 
