@@ -247,8 +247,8 @@ button, input { font: inherit; color: inherit; }
 }
 .chip:hover { color: var(--ink); border-color: var(--ink-3); }
 .chip.selected { background: var(--ink); border-color: var(--ink); color: var(--paper); }
-.age-filter label { font-size: 13px; color: var(--ink-3); }
-.age-filter select, .age-filter input {
+.age-filter label, .games-filter label, .games-filter span { font-size: 13px; color: var(--ink-3); }
+.age-filter select, .age-filter input, .games-filter select {
   border: 1px solid var(--rule);
   border-radius: 3px;
   background: var(--paper);

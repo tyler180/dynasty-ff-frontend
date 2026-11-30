@@ -24,7 +24,7 @@ import {
 } from "./api-client";
 import { pfrGamelogUrl } from "./pfr";
 import { mflPlayerUrl } from "./mfl";
-import { parseAge } from "./trend-filters";
+import { defaultTrendGames, parseAge, snapWindowNote, trendGameOptions } from "./trend-filters";
 
 type View = "overview" | "roster" | "free-agents" | "draft";
 type RookiePool = "overall" | "offense" | "idp";
@@ -58,7 +58,7 @@ const ageOperators: Array<{ value: AgeOperator; label: string }> = [
   { value: "gte", label: ">=" },
 ];
 const trendPositions: TrendPosition[] = ["DE", "DT", "LB", "CB", "S"];
-const defaultTrendFilters: TrendFilters = { age: 28, ageOp: "lt", positions: [], positionMode: "include" };
+const defaultTrendFilters: TrendFilters = { games: defaultTrendGames, age: 28, ageOp: "lt", positions: [], positionMode: "include" };
 // Wait for typing to pause before asking for a new list.
 const ageDebounceMilliseconds = 400;
 
@@ -127,12 +127,13 @@ export default function Home() {
     }
   }, [auth.authorizedFetch]);
 
-  // Your defenders for the free-agent comparison; loaded with the tab, not per click.
-  const loadRoster = useCallback(async () => {
+  // Your defenders for the free-agent comparison, in the list's snap-share
+  // window; loaded with the tab and when the window changes, not per click.
+  const loadRoster = useCallback(async (games: number) => {
     const requestId = ++latestRosterRequest.current;
     setDefensiveRoster({ status: "loading" });
     try {
-      const response = await defensiveRosterComparison(auth.authorizedFetch);
+      const response = await defensiveRosterComparison(auth.authorizedFetch, games);
       if (requestId !== latestRosterRequest.current) return;
       if (!response.defensive_roster) throw new Error("Roster comparison response was empty");
       setDefensiveRoster({
@@ -159,7 +160,7 @@ export default function Home() {
         setView("draft");
       } else if (latestView.current === "free-agents") {
         void loadTrends(latestTrendFilters.current);
-        void loadRoster();
+        void loadRoster(latestTrendFilters.current.games);
       } else {
         // Free agents and your roster change with the snapshot; reload them the next time the tab opens.
         setTrends({ status: "idle" });
@@ -184,16 +185,18 @@ export default function Home() {
   const selectView = (next: View) => {
     setView(next);
     if (next === "free-agents" && trends.status === "idle") void loadTrends(trendFilters);
-    if (next === "free-agents" && defensiveRoster.status === "idle") void loadRoster();
+    if (next === "free-agents" && defensiveRoster.status === "idle") void loadRoster(trendFilters.games);
   };
 
   // Stable, so the age box's debounce effect does not restart on each render.
   const changeTrendFilters = useCallback((change: Partial<TrendFilters>) => {
-    const next = { ...latestTrendFilters.current, ...change };
+    const previous = latestTrendFilters.current;
+    const next = { ...previous, ...change };
     latestTrendFilters.current = next;
     setTrendFilters(next);
     void loadTrends(next);
-  }, [loadTrends]);
+    if (next.games !== previous.games) void loadRoster(next.games);
+  }, [loadTrends, loadRoster]);
 
   if (!auth.ready) return <AuthScreen title="Opening Dynasty FF…" />;
   if (!auth.user) {
@@ -281,7 +284,7 @@ export default function Home() {
         {view === "roster" && <RosterPlan analysis={analysis} />}
 
         {view === "free-agents" && (
-          <FreeAgents state={trends} roster={defensiveRoster} filters={trendFilters} onFiltersChange={changeTrendFilters} onRetry={() => void loadTrends(trendFilters)} onRetryRoster={() => void loadRoster()} />
+          <FreeAgents state={trends} roster={defensiveRoster} filters={trendFilters} onFiltersChange={changeTrendFilters} onRetry={() => void loadTrends(trendFilters)} onRetryRoster={() => void loadRoster(trendFilters.games)} />
         )}
 
         {view === "draft" && (
@@ -600,7 +603,9 @@ function FreeAgents({
         </table>
       )}
       <p className="note">
-        Compares each player&apos;s share of team defensive snaps in his last three games with the three before, which can reach back into last season. A rise counts when it is at least 10 points and at least two of the recent games confirm it.
+        {data
+          ? snapWindowNote(data.config.recent_games, data.config.minimum_confirming_games)
+          : snapWindowNote(filters.games, Math.ceil((2 * filters.games) / 3))}
       </p>
     </section>
   );
@@ -653,6 +658,15 @@ function TrendFilterControls({
             );
           })}
         </div>
+      </div>
+      <div className="filter-group games-filter">
+        <label htmlFor="trend-games">Last</label>
+        <select id="trend-games" aria-label="Snap-share games" title="Compare the last N games with the N before them" value={filters.games} onChange={(event) => onFiltersChange({ games: Number(event.target.value) })}>
+          {trendGameOptions.map((games) => (
+            <option key={games} value={games}>{games}</option>
+          ))}
+        </select>
+        <span>games</span>
       </div>
       <div className="filter-group age-filter">
         <label htmlFor="age-operator">Age</label>
