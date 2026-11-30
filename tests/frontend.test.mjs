@@ -125,8 +125,9 @@ test("links free-agent names to their PFR game log in a new tab", async () => {
 
 test("sends the free-agent age and position filters to the trends API", async () => {
   const { defensiveFreeAgentTrends } = await loadModule("app/api-client.ts");
-  const base = { ageOp: "lt", positions: [], positionMode: "include" };
+  const base = { games: 3, ageOp: "lt", positions: [], positionMode: "include" };
   const cases = [
+    [{ ...base, games: 8 }, { games: "8" }],
     [{ ...base, age: 28 }, { age: "28", age_op: "lt", positions: null, position_mode: null, max_age: null }],
     [{ ...base }, { age: null, age_op: null, positions: null, position_mode: null }],
     [{ ...base, age: 30, ageOp: "gte" }, { age: "30", age_op: "gte" }],
@@ -142,6 +143,7 @@ test("sends the free-agent age and position filters to the trends API", async ()
     await defensiveFreeAgentTrends(fetcher, filters);
     assert.equal(requested.pathname, "/v1/free-agents/defensive-trends");
     assert.equal(requested.searchParams.get("limit"), "25");
+    assert.equal(requested.searchParams.get("games"), String(filters.games));
     assert.equal(requested.searchParams.get("position_groups"), null);
     for (const [key, value] of Object.entries(want)) {
       assert.equal(requested.searchParams.get(key), value, `${JSON.stringify(filters)} ${key}`);
@@ -159,6 +161,20 @@ test("reads the free-agent age box", async () => {
   }
 });
 
+test("offers a 3-8 game snap-share window, defaulting to 3", async () => {
+  const { trendGameOptions, defaultTrendGames, snapWindowNote } = await loadModule("app/trend-filters.ts");
+  assert.deepEqual(trendGameOptions, [3, 4, 5, 6, 7, 8]);
+  assert.equal(defaultTrendGames, 3);
+  assert.match(snapWindowNote(5, 4), /last 5 games with the 5 before/);
+  assert.match(snapWindowNote(5, 4), /at least 4 of the 5 recent games/);
+  const page = await readFile(new URL("app/page.tsx", root), "utf8");
+  assert.match(page, /aria-label="Snap-share games"/);
+  assert.match(page, /defaultTrendFilters: TrendFilters = \{ games: defaultTrendGames,/);
+  // The roster comparison follows the list's window.
+  assert.match(page, /if \(next\.games !== previous\.games\) void loadRoster\(next\.games\)/);
+  assert.match(page, /snapWindowNote\(data\.config\.recent_games, data\.config\.minimum_confirming_games\)/);
+});
+
 test("offers position chips with include/exclude and an age comparison on the free-agent view", async () => {
   const page = await readFile(new URL("app/page.tsx", root), "utf8");
   assert.match(page, /const trendPositions: TrendPosition\[\] = \["DE", "DT", "LB", "CB", "S"\]/);
@@ -167,7 +183,7 @@ test("offers position chips with include/exclude and an age comparison on the fr
   for (const operator of ["lt", "lte", "gt", "gte"]) {
     assert.match(page, new RegExp(`value: "${operator}"`));
   }
-  assert.match(page, /defaultTrendFilters: TrendFilters = \{ age: 28, ageOp: "lt"/);
+  assert.match(page, /defaultTrendFilters: TrendFilters = \{ games: defaultTrendGames, age: 28, ageOp: "lt"/);
   assert.doesNotMatch(page, /positionGroup/);
 });
 
@@ -184,13 +200,14 @@ test("builds MFL player links that MFL redirects to the league's server", async 
   }
 });
 
-test("asks for your defensive roster by league, season and franchise", async () => {
+test("asks for your defensive roster by league, season, franchise and window", async () => {
   const { defensiveRosterComparison, leagueCoordinates } = await loadModule("app/api-client.ts");
   let requested;
   await defensiveRosterComparison(async (input) => {
     requested = new URL(input);
     return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
-  });
+  }, 6);
+  assert.equal(requested.searchParams.get("games"), "6");
   assert.equal(requested.pathname, "/v1/roster/defensive-comparison");
   assert.equal(requested.searchParams.get("season"), String(leagueCoordinates.season));
   assert.equal(requested.searchParams.get("league_id"), leagueCoordinates.leagueId);
@@ -211,5 +228,5 @@ test("shows MFL links, season points and a roster comparison on the free-agent v
   assert.match(page, /aria-label="Compare with"/);
   assert.match(page, /"Position group" : "Exact position"/);
   assert.match(page, /useState<CompareBy>\("group"\)/);
-  assert.match(page, /next === "free-agents" && defensiveRoster\.status === "idle"\) void loadRoster\(\)/);
+  assert.match(page, /next === "free-agents" && defensiveRoster\.status === "idle"\) void loadRoster\(trendFilters\.games\)/);
 });

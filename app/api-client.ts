@@ -154,6 +154,7 @@ export type DefensiveTrendsResponse = {
     list_built_at?: string;
     saved?: boolean;
     points_available?: boolean;
+    games?: number;
     config: { recent_games: number; minimum_confirming_games: number; max_age?: number };
     trends: DefensiveTrend[] | null;
   };
@@ -163,10 +164,12 @@ export type TrendPosition = "DE" | "DT" | "LB" | "CB" | "S";
 export type AgeOperator = "lt" | "lte" | "gt" | "gte";
 export type PositionMode = "include" | "exclude";
 
+// games is the snap-share window (3-8): the last N games against the N before.
 // age with ageOp compares each player's age (undefined: any age; players with
 // no known age are always kept). positions are kept or removed as
 // positionMode says; an empty list keeps every position.
 export type TrendFilters = {
+  games: number;
   age?: number;
   ageOp: AgeOperator;
   positions: TrendPosition[];
@@ -181,6 +184,7 @@ export async function defensiveFreeAgentTrends(
     season: String(leagueCoordinates.season),
     league_id: leagueCoordinates.leagueId,
     limit: "25",
+    games: String(filters.games),
   });
   if (filters.age !== undefined) {
     query.set("age", String(filters.age));
@@ -208,15 +212,18 @@ export type DefensiveRosterResponse = {
     franchise_id: string;
     snapshot_observed_at: string;
     points_available: boolean;
+    games?: number;
     players: RosterDefender[] | null;
   };
 };
 
-export async function defensiveRosterComparison(fetcher: AuthorizedFetch): Promise<DefensiveRosterResponse> {
+// games matches the free-agent list's window, so both sides compare alike.
+export async function defensiveRosterComparison(fetcher: AuthorizedFetch, games: number): Promise<DefensiveRosterResponse> {
   const query = new URLSearchParams({
     season: String(leagueCoordinates.season),
     league_id: leagueCoordinates.leagueId,
     franchise_id: leagueCoordinates.franchiseId,
+    games: String(games),
   });
   return request<DefensiveRosterResponse>(fetcher, `/v1/roster/defensive-comparison?${query}`);
 }
