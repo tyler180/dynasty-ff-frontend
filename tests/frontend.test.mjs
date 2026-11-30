@@ -77,7 +77,7 @@ test("renders the live analysis instead of the original rookie mock", async () =
   assert.match(client, /analysis:\s*LiveAnalysis/);
 });
 
-// app/pfr.ts, app/api-client.ts and app/trend-filters.ts have no imports, so they can be transpiled
+// app/pfr.ts, app/mfl.ts, app/api-client.ts and app/trend-filters.ts have no imports, so they can be transpiled
 // and loaded directly without relying on Node's TypeScript support.
 async function loadModule(path) {
   const { default: ts } = await import("typescript");
@@ -169,4 +169,47 @@ test("offers position chips with include/exclude and an age comparison on the fr
   }
   assert.match(page, /defaultTrendFilters: TrendFilters = \{ age: 28, ageOp: "lt"/);
   assert.doesNotMatch(page, /positionGroup/);
+});
+
+test("builds MFL player links that MFL redirects to the league's server", async () => {
+  const { mflPlayerUrl } = await loadModule("app/mfl.ts");
+  assert.equal(mflPlayerUrl("16163", 2026, "79286"), "https://www.myfantasyleague.com/2026/player?L=79286&P=16163");
+  assert.equal(mflPlayerUrl(" 16163 ", 2026, " 79286 "), "https://www.myfantasyleague.com/2026/player?L=79286&P=16163");
+  for (const [id, season, league] of [
+    [undefined, 2026, "79286"], ["", 2026, "79286"], ["WilsMa04", 2026, "79286"], ["16163&x=1", 2026, "79286"],
+    ["16163", undefined, "79286"], ["16163", 1999, "79286"], ["16163", 2026.5, "79286"],
+    ["16163", 2026, undefined], ["16163", 2026, "abc"],
+  ]) {
+    assert.equal(mflPlayerUrl(id, season, league), undefined, `${id} ${season} ${league} should not link`);
+  }
+});
+
+test("asks for your defensive roster by league, season and franchise", async () => {
+  const { defensiveRosterComparison, leagueCoordinates } = await loadModule("app/api-client.ts");
+  let requested;
+  await defensiveRosterComparison(async (input) => {
+    requested = new URL(input);
+    return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+  });
+  assert.equal(requested.pathname, "/v1/roster/defensive-comparison");
+  assert.equal(requested.searchParams.get("season"), String(leagueCoordinates.season));
+  assert.equal(requested.searchParams.get("league_id"), leagueCoordinates.leagueId);
+  assert.equal(requested.searchParams.get("franchise_id"), leagueCoordinates.franchiseId);
+});
+
+test("shows MFL links, season points and a roster comparison on the free-agent view", async () => {
+  const [page, client] = await Promise.all([
+    readFile(new URL("app/page.tsx", root), "utf8"),
+    readFile(new URL("app/api-client.ts", root), "utf8"),
+  ]);
+  assert.match(client, /mfl_player_id\?: string/);
+  assert.match(client, /season_points\?: SeasonPoints/);
+  assert.match(page, /mflPlayerUrl\(trend\.mfl_player_id, season, leagueCoordinates\.leagueId\)/);
+  assert.match(page, /title=\{`\$\{trend\.name\} on MyFantasyLeague \(opens in a new tab\)`\}>MFL<\/a>/);
+  assert.match(page, /<th scope="col" className="num">Points<\/th>/);
+  assert.match(page, /aria-expanded=\{open\}/);
+  assert.match(page, /aria-label="Compare with"/);
+  assert.match(page, /"Position group" : "Exact position"/);
+  assert.match(page, /useState<CompareBy>\("group"\)/);
+  assert.match(page, /next === "free-agents" && defensiveRoster\.status === "idle"\) void loadRoster\(\)/);
 });

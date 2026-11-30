@@ -118,6 +118,10 @@ export type DefensiveTrend = {
   name: string;
   // Pro Football Reference player ID; absent when no snap fact carries one.
   pfr_player_id?: string;
+  // MFL player ID; absent for a rostered player MFL has not scored this season.
+  mfl_player_id?: string;
+  // Fantasy points so far this season; absent when points are unavailable.
+  season_points?: SeasonPoints;
   position?: string;
   position_group: string;
   age: number | null;
@@ -133,6 +137,8 @@ export type DefensiveTrend = {
   reason: string;
 };
 
+export type SeasonPoints = { points: number; games: number; points_per_game: number };
+
 export type DefensiveTrendsResponse = {
   action: "top_defensive_free_agent_trends";
   status: "ok";
@@ -147,6 +153,7 @@ export type DefensiveTrendsResponse = {
     position_mode?: PositionMode;
     list_built_at?: string;
     saved?: boolean;
+    points_available?: boolean;
     config: { recent_games: number; minimum_confirming_games: number; max_age?: number };
     trends: DefensiveTrend[] | null;
   };
@@ -184,6 +191,34 @@ export async function defensiveFreeAgentTrends(
     query.set("position_mode", filters.positionMode);
   }
   return request<DefensiveTrendsResponse>(fetcher, `/v1/free-agents/defensive-trends?${query}`);
+}
+
+// A rostered defender, with the same snap trend as a free agent whatever his
+// signal, for comparing with a rising free agent.
+export type RosterDefender = DefensiveTrend & {
+  status: "active" | "injured_reserve" | "taxi" | string;
+  nfl_team?: string;
+};
+
+export type DefensiveRosterResponse = {
+  action: "defensive_roster_comparison";
+  status: "ok";
+  defensive_roster?: {
+    league_season: number;
+    franchise_id: string;
+    snapshot_observed_at: string;
+    points_available: boolean;
+    players: RosterDefender[] | null;
+  };
+};
+
+export async function defensiveRosterComparison(fetcher: AuthorizedFetch): Promise<DefensiveRosterResponse> {
+  const query = new URLSearchParams({
+    season: String(leagueCoordinates.season),
+    league_id: leagueCoordinates.leagueId,
+    franchise_id: leagueCoordinates.franchiseId,
+  });
+  return request<DefensiveRosterResponse>(fetcher, `/v1/roster/defensive-comparison?${query}`);
 }
 
 export type AnalysisResponse = {
